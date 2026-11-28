@@ -1,0 +1,381 @@
+name: Terraform Destroy Verification
+
+# 手動実行のみ
+on:
+  workflow_dispatch:
+    inputs:
+      execute_destroy:
+        description: 'Execute Terraform Destroy'
+        required: true
+        type: boolean
+        default: false
+
+      confirmation:
+        description: 'Type destroy-dev to confirm'
+        required: false
+        type: string
+        default: ''
+
+# GitHubとOIDCに必要な権限
+permissions:
+  contents: read
+  id-token: write
+
+# Terraformの同時実行制御
+concurrency:
+  group: terraform-dev
+  cancel-in-progress: false
+
+jobs:
+  destroy:
+    name: Verify Terraform Destroy
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    # 一時的な検証用ブランチのみ実行
+    if: github.ref == 'refs/heads/feature/terraform-cicd'
+
+    # Destroy専用Environment
+    environment: terraform-destroy
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform/environments/dev
+
+    steps:
+      # 1. 削除確認入力の検証
+      - name: Verify Destroy Confirmation
+        working-directory: ${{ runner.temp }}
+        env:
+          EXECUTE_DESTROY: ${{ inputs.execute_destroy }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          if [[ "$EXECUTE_DESTROY" == "true" ]]; then
+            if [[ "$CONFIRMATION" != "destroy-dev" ]]; then
+              echo "::error::Invalid destroy confirmation."
+              exit 1
+            fi
+            echo "Destroy execution explicitly confirmed."
+          else
+            echo "Destroy plan only. No resources will be deleted."
+          fi
+
+      # 2. リポジトリ取得
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # 3. Terraform CLI準備
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+
+      # 4. OIDC認証
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          role-session-name: RaiseTechTerraformDestroy
+          role-duration-seconds: 3600
+
+      # 5. AWSアカウントとIAM Role確認
+      - name: Verify AWS Identity
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query 'Account' \
+            --output text)
+
+          ACTUAL_ARN=$(aws sts get-caller-identity \
+            --query 'Arn' \
+            --output text)
+
+          EXPECTED_ARN="arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/RaiseTechTerraformApplyRole/RaiseTechTerraformDestroy"
+
+          if [[ "$ACTUAL_ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
+            echo "::error::AWS account ID mismatch."
+            exit 1
+          fi
+
+          if [[ "$ACTUAL_ARN" != "$EXPECTED_ARN" ]]; then
+            echo "::error::IAM Role mismatch."
+            exit 1
+          fi
+
+          echo "AWS account and Destroy session verified."
+
+      # 6. S3 Backend初期化
+      - name: Terraform Init
+        run: terraform init -input=false -no-color -lockfile=readonly
+
+      # S3 Backendの接続先確認
+      - name: Verify Terraform Backend
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          EXPECTED_BUCKET="aws-multi-az-portfolio-state-${EXPECTED_ACCOUNT_ID}-apne1"
+
+          if ! jq -e \
+            --arg bucket "$EXPECTED_BUCKET" '
+              .backend.type == "s3" and
+              .backend.config.bucket == $bucket and
+              .backend.config.key ==
+                "raisetech-aws-labs/dev/terraform.tfstate" and
+              .backend.config.region == "ap-northeast-1" and
+              .backend.config.encrypt == true and
+              .backend.config.use_lockfile == true
+            ' .terraform/terraform.tfstate > /dev/null; then
+
+            echo "::error::Unexpected Terraform backend configuration."
+            exit 1
+          fi
+
+          echo "Terraform backend verified."
+
+      # 7. Workspace確認
+      - name: Verify Terraform Workspace
+        run: |
+          if [[ "$(terraform workspace show)" != "default" ]]; then
+            echo "::error::Unexpected Terraform workspace."
+            exit 1
+          fi
+
+          echo "Terraform workspace verified."
+
+      # 8. Terraform構成検証
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      # 9. Destroy Plan生成
+      - name: Terraform Destroy Plan
+        env:
+          TF_VAR_my_ip: ${{ secrets.MY_IP_CIDR }}
+          TF_VAR_ec2_key_name: ${{ vars.EC2_KEY_NAME }}
+          TF_VAR_notification_email: ${{ secrets.NOTIFICATION_EMAIL }}
+        run: |
+          umask 077
+
+          terraform plan \
+            -destroy \
+            -input=false \
+            -no-color \
+            -lock-timeout=3m \
+            -out="$RUNNER_TEMP/destroy.tfplan" \
+            > "$RUNNER_TEMP/terraform-destroy-plan.log" 2>&1
+
+          echo "Terraform destroy plan successfully created."
+
+      # 10. Destroy Planの安全性検証
+      - name: Verify Terraform Destroy Plan
+        id: verify_plan
+        run: |
+          umask 077
+
+          SUMMARY=$(terraform show -json "$RUNNER_TEMP/destroy.tfplan" \
+            2> "$RUNNER_TEMP/terraform-destroy-show.log" |
+            jq -e --slurpfile allowlist destroy-allowlist.json '
+              ($allowlist[0]) as $allowed |
+              (.resource_changes // []) as $changes |
+
+              {
+                delete_count: (
+                  [$changes[] |
+                    select(
+                      .mode == "managed" and
+                      .change.actions == ["delete"]
+                    )
+                  ] | length
+                ),
+
+                blocked_count: (
+                  [$changes[] |
+                    . as $resource |
+                    select(
+                      if .mode == "managed" then
+                        .change.actions != ["delete"] or
+                        ($allowed | index($resource.address)) == null
+                      elif .mode == "data" then
+                        .change.actions != ["read"] and
+                        .change.actions != ["no-op"]
+                      else
+                        true
+                      end
+                    )
+                  ] | length
+                ),
+
+                unexpected_operations: (
+                  [$changes[] |
+                    select(
+                      .previous_address != null or
+                      .change.importing != null or
+                      .deposed != null
+                    )
+                  ] | length
+                ),
+
+                unsafe_s3_targets: (
+                  [$changes[] |
+                    select(
+                      .mode == "managed" and
+                      (.type | startswith("aws_s3_bucket"))
+                    ) |
+                    select(
+                      (
+                        (.change.before.bucket // "") |
+                        startswith("raisetech-tf-alb-logs-") | not
+                      ) or
+                      (
+                        .type == "aws_s3_bucket" and
+                        (
+                          .address != "module.logging.aws_s3_bucket.alb_logs" or
+                          .change.before.force_destroy != true
+                        )
+                      )
+                    )
+                  ] | length
+                ),
+
+                applyable: .applyable,
+                complete: .complete,
+                errored: .errored
+              }
+            ')
+
+          echo "$SUMMARY" | jq .
+
+          if ! echo "$SUMMARY" | jq -e '
+            .blocked_count == 0 and
+            .unexpected_operations == 0 and
+            .unsafe_s3_targets == 0 and
+            .complete == true and
+            .errored == false and
+            (
+              (.delete_count > 0 and .applyable == true) or
+              (.delete_count == 0 and .applyable == false)
+            )
+          ' > /dev/null; then
+
+            echo "::error::Destroy plan verification failed."
+            exit 1
+          fi
+
+          APPLYABLE=$(echo "$SUMMARY" | jq -r '.applyable')
+
+          echo "applyable=$APPLYABLE" >> "$GITHUB_OUTPUT"
+
+          echo "Terraform destroy plan verification passed."
+
+      # 11. 保存したDestroy Planを適用
+      - name: Terraform Destroy
+        if: inputs.execute_destroy && steps.verify_plan.outputs.applyable == 'true'
+        run: |
+          umask 077
+
+          if terraform apply \
+            -input=false \
+            -no-color \
+            -lock-timeout=3m \
+            "$RUNNER_TEMP/destroy.tfplan" \
+            > "$RUNNER_TEMP/terraform-destroy-apply.log" 2>&1; then
+
+            echo "Terraform destroy completed successfully."
+
+          else
+
+            echo "::error::Terraform destroy failed."
+            exit 1
+
+          fi
+
+      # 12. Destroy後のState確認
+      - name: Verify Empty Terraform State
+        if: inputs.execute_destroy
+        run: |
+          MANAGED_COUNT=$(terraform state pull |
+            jq -er '
+              if (.resources | type) != "array" then
+                error("Invalid Terraform state structure")
+              else
+                [
+                  .resources[]
+                  | select(.mode == "managed")
+                  | .instances[]
+                ] | length
+              end
+            ')
+
+          echo "Remaining managed resources: $MANAGED_COUNT"
+
+          if [[ "$MANAGED_COUNT" != "0" ]]; then
+            echo "::error::Managed resources remain in Terraform state."
+            exit 1
+          fi
+
+          echo "Terraform state verification passed."
+
+      # 13. エラー分類
+      - name: Diagnose Terraform Failure
+        if: failure()
+        working-directory: ${{ runner.temp }}
+        run: |
+          for LOG_FILE in \
+            "$RUNNER_TEMP/terraform-destroy-plan.log" \
+            "$RUNNER_TEMP/terraform-destroy-show.log" \
+            "$RUNNER_TEMP/terraform-destroy-apply.log"
+          do
+            if [[ ! -s "$LOG_FILE" ]]; then
+              continue
+            fi
+
+            echo "Checking $(basename "$LOG_FILE")"
+
+            if grep -Eiq 'AccessDenied|UnauthorizedOperation|not authorized' "$LOG_FILE"; then
+              echo "::warning::Possible IAM permission error."
+
+            elif grep -Eiq 'ExpiredToken|InvalidClientTokenId|InvalidIdentityToken' "$LOG_FILE"; then
+              echo "::warning::Possible AWS authentication error."
+
+            elif grep -Eiq 'Error acquiring the state lock' "$LOG_FILE"; then
+              echo "::warning::Possible Terraform state lock error."
+
+            elif grep -Eiq 'Saved plan is stale|Saved plan does not match' "$LOG_FILE"; then
+              echo "::warning::Possible Terraform plan mismatch."
+
+            elif grep -Eiq 'DependencyViolation|ResourceInUse|DeleteConflict' "$LOG_FILE"; then
+              echo "::warning::Possible resource dependency error."
+
+            elif grep -Eiq 'BucketNotEmpty' "$LOG_FILE"; then
+              echo "::warning::Possible non-empty S3 bucket."
+
+            elif grep -Eiq 'Throttling|RequestLimitExceeded|TooManyRequests' "$LOG_FILE"; then
+              echo "::warning::Possible AWS API throttling."
+
+            elif grep -Eiq 'timed out|deadline exceeded|timeout while' "$LOG_FILE"; then
+              echo "::warning::Possible timeout error."
+
+            else
+              echo "No known error pattern detected."
+            fi
+          done
+
+          echo "Check Terraform state and AWS CloudTrail."
+
+      # 14. 機密情報を含む一時ファイルの削除
+      - name: Cleanup Terraform Temporary Files
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          rm -f -- \
+            "$RUNNER_TEMP/destroy.tfplan" \
+            "$RUNNER_TEMP/terraform-destroy-plan.log" \
+            "$RUNNER_TEMP/terraform-destroy-show.log" \
+            "$RUNNER_TEMP/terraform-destroy-apply.log"
+
+          echo "Terraform temporary files removed."
