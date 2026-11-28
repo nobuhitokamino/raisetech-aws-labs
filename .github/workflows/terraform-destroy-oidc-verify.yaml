@@ -1,0 +1,29 @@
+name: Terraform Destroy Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute_destroy:
+        description: 'Execute Terraform Destroy'
+        required: true
+        type: boolean
+        default: false
+
+      confirmation:
+        description: 'Type destroy-dev to confirm'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  registration:
+    name: Verification Workflow Registration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Registration only
+        run: |
+          echo "Select the feature/terraform-cicd branch."
+          echo "No AWS or Terraform operations are performed."
