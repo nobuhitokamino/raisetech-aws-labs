@@ -104,7 +104,7 @@ jobs:
 
     needs: validate
 
-    # 一時的なCD検証条件
+    # 一時的なCD検証条件（検証用ブランチへの明示的なPushのみ）
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/feature/terraform-cicd' &&
