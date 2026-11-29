@@ -19,14 +19,20 @@ jobs:
   plan:
     name: Plan Terraform
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
-    # mainブランチのみ実行
-    if: github.ref == 'refs/heads/main'
+    # 検証用ブランチのみ実行
+    if: github.ref == 'refs/heads/feature/terraform-cicd'
+
+    # 一時的なPlan検証専用Environment
+    environment: terraform-plan-verify
 
     steps:
       # 1. リポジトリを取得
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # 2. Terraform CLIを準備
       - name: Set up Terraform
@@ -42,6 +48,34 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-northeast-1
           role-session-name: RaiseTechTerraformPlan
+
+      # AWSアカウントとPlan Roleの確認
+      - name: Verify AWS Identity
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query 'Account' \
+            --output text)
+
+          ACTUAL_ARN=$(aws sts get-caller-identity \
+            --query 'Arn' \
+            --output text)
+
+          EXPECTED_ARN="arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/RaiseTechTerraformCDRole/RaiseTechTerraformPlan"
+
+          if [[ "$ACTUAL_ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
+            echo "::error::AWS account ID mismatch."
+            exit 1
+          fi
+
+          if [[ "$ACTUAL_ARN" != "$EXPECTED_ARN" ]]; then
+            echo "::error::IAM Role mismatch."
+            exit 1
+          fi
+
+          echo "AWS account and Plan Role verified."
 
       # 4. S3 Backendを初期化
       - name: Terraform Init
