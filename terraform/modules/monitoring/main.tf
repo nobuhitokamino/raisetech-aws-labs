@@ -85,6 +85,8 @@ resource "aws_cloudwatch_metric_alarm" "unhealthy_host" {
 
 # EC2 CPU Utilization Alarm
 resource "aws_cloudwatch_metric_alarm" "ec2_cpu" {
+  count = 0
+
   alarm_name        = "raisetech-tf-ec2-high-cpu"
   alarm_description = "Detect high EC2 CPU utilization"
 
