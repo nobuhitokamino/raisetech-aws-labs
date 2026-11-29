@@ -10,6 +10,7 @@ on:
     paths:
       - 'terraform/**'
       - '.github/workflows/terraform-check.yaml'
+      - '.github/workflows/terraform-cd.yaml'
 
   pull_request:
     branches:
@@ -17,8 +18,15 @@ on:
     paths:
       - 'terraform/**'
       - '.github/workflows/terraform-check.yaml'
+      - '.github/workflows/terraform-cd.yaml'
 
   workflow_dispatch:
+    inputs:
+      verify_cd:
+        description: 'Verify Terraform CD pipeline'
+        required: true
+        type: boolean
+        default: false
 
 # GitHubリポジトリへの権限
 permissions:
@@ -33,6 +41,8 @@ jobs:
       # 1. GitHubリポジトリを取得
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # 2. Terraform CLIを準備
       - name: Set up Terraform
@@ -74,22 +84,52 @@ jobs:
             --framework terraform \
             --check CKV_AWS_17,CKV_AWS_16,CKV_AWS_24
 
-            # 6. Database Moduleのテスト準備
+      # 9. Database Moduleのテスト準備
       - name: Terraform Test Init - Database
         working-directory: terraform/modules/database
         run: terraform init -backend=false -input=false
 
-      # 9. Database Moduleのテスト
+      # 10. Database Moduleのテスト
       - name: Terraform Test - Database
         working-directory: terraform/modules/database
         run: terraform test -no-color
 
-      # 10. Security Moduleのテスト準備
+      # 11. Security Moduleのテスト準備
       - name: Terraform Test Init - Security
         working-directory: terraform/modules/security
         run: terraform init -backend=false -input=false
 
-      # 11. Security Moduleのテスト
+      # 12. Security Moduleのテスト
       - name: Terraform Test - Security
         working-directory: terraform/modules/security
         run: terraform test -no-color
+
+  # CI成功後にTerraform CDを呼び出す
+  cd:
+    name: Terraform CD
+
+    needs: validate
+
+    # 一時的なCD検証条件
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/feature/terraform-cicd' &&
+      inputs.verify_cd == true
+
+    # Terraform操作の同時実行制御
+    concurrency:
+      group: terraform-dev
+      cancel-in-progress: false
+
+    # CDに必要な権限のみ付与
+    permissions:
+      contents: read
+      id-token: write
+
+    # 再利用可能なワークフローを呼び出す
+    uses: ./.github/workflows/terraform-cd.yaml
+
+    # 必要なSecretのみ渡す
+    secrets:
+      MY_IP_CIDR: ${{ secrets.MY_IP_CIDR }}
+      NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
