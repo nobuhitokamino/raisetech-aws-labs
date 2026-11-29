@@ -21,7 +21,10 @@ jobs:
     timeout-minutes: 15
 
     # 一時的な検証条件
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/terraform-cicd'
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/feature/terraform-cicd' &&
+      contains(github.event.head_commit.message, '[verify-cd]')
 
     environment: terraform-plan-verify
 
@@ -350,7 +353,11 @@ jobs:
     needs: plan
 
     # 一時的な検証条件
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/terraform-cicd' && needs.plan.outputs.applyable == 'true'
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/feature/terraform-cicd' &&
+      contains(github.event.head_commit.message, '[verify-cd]') &&
+      needs.plan.outputs.applyable == 'true'
 
     environment: terraform-apply
 

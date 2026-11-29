@@ -21,12 +21,6 @@ on:
       - '.github/workflows/terraform-cd.yaml'
 
   workflow_dispatch:
-    inputs:
-      verify_cd:
-        description: 'Verify Terraform CD pipeline'
-        required: true
-        type: boolean
-        default: false
 
 # GitHubリポジトリへの権限
 permissions:
@@ -112,9 +106,9 @@ jobs:
 
     # 一時的なCD検証条件
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      github.event_name == 'push' &&
       github.ref == 'refs/heads/feature/terraform-cicd' &&
-      inputs.verify_cd == true
+      contains(github.event.head_commit.message, '[verify-cd]')
 
     # Terraform操作の同時実行制御
     concurrency:
