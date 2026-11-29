@@ -96,7 +96,7 @@ resource "aws_cloudwatch_metric_alarm" "ec2_cpu" {
   evaluation_periods  = 2
   datapoints_to_alarm = 2
 
-  threshold           = 70
+  threshold           = 75
   comparison_operator = "GreaterThanOrEqualToThreshold"
 
   treat_missing_data = "missing"
