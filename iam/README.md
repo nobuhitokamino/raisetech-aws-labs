@@ -563,6 +563,44 @@ Plan RoleはPlanをアップロードし、Apply Roleは保存されたPlanの�
 
 詳細は[Terraform CI/CD詳細設計](../terraform/docs/cicd-design.md)を参照してください。
 
+### 9.3 SSE-KMS採用時の権限設計
+
+現在のPlan保存用S3ではSSE-S3（AES256）を使用しています。
+
+実運用でSSE-KMSを採用する場合は、
+カスタマー管理KMSキーを使用し、
+暗号化キーの利用権限についても最小権限を適用します。
+
+| IAM Role | 主な追加権限 | 用途 |
+|---|---|---|
+| Plan Role | kms:GenerateDataKey | PutObject時の暗号化 |
+| Apply Role | kms:Decrypt | GetObject時の復号 |
+
+上記は現在の単一PutObject・GetObjectによる
+ファイル受け渡しを前提とした権限です。
+
+SSE-KMSへの移行時には、以下を考慮します。
+
+- IAMポリシーとKMSキーポリシーの整合性
+- 対象KMSキーのARNによる権限の制限
+- kms:ViaServiceなどの条件キーによる利用経路の制限
+- 暗号化キーの管理者と利用者の分離
+- S3バケットポリシーによる指定KMSキーの使用強制
+- CloudTrailによるKMSキーの利用状況の監査
+- キーローテーションの有効化・周期の検討
+- KMSキーの無効化・削除に伴うデータ復号への影響
+- KMSキーおよびAPIリクエストに伴うコスト
+
+本番環境への導入前には、小規模な検証用オブジェクトを使用し、
+各IAM Roleで必要な操作のみが許可されることを確認します。
+
+なお、今回の学習環境ではSSE-KMSへの移行および
+KMS関連の権限追加は実施していません。
+
+参考：
+- [AWS KMSキーによるサーバー側の暗号化](https://docs.aws.amazon.com/ja_jp/AmazonS3/latest/userguide/UsingKMSEncryption.html)
+- [CloudTrailによるAWS KMS APIコールの記録](https://docs.aws.amazon.com/ja_jp/kms/latest/developerguide/logging-using-cloudtrail.html)
+
 ## 10. IAMポリシーの検証
 
 ### 10.1 検証方法

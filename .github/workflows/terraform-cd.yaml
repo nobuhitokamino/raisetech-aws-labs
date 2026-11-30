@@ -488,21 +488,43 @@ jobs:
       - name: Terraform Validate
         run: terraform validate -no-color
 
-      # 9. 保存済みPlanの取得
+      # 9. 保存済みPlanの暗号化確認・取得
       - name: Download Terraform Plan
+        env:
+          AWS_RETRY_MODE: standard
+          AWS_MAX_ATTEMPTS: "3"
+
         run: |
           umask 077
 
-          ENCRYPTION=$(aws s3api get-object \
+          # 暗号化方式の確認
+          if ! ENCRYPTION=$(aws s3api head-object \
             --bucket "$PLAN_BUCKET" \
             --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
             --key "$PLAN_KEY" \
             --query ServerSideEncryption \
-            --output text \
-            "$RUNNER_TEMP/tfplan")
+            --output text); then
+
+            echo "::error::Failed to retrieve Terraform plan metadata."
+            exit 1
+          fi
 
           if [[ "$ENCRYPTION" != "AES256" ]]; then
             echo "::error::Unexpected plan encryption configuration."
+            exit 1
+          fi
+
+          echo "Terraform plan encryption verified."
+
+          # Planファイルの取得
+          if ! aws s3api get-object \
+            --bucket "$PLAN_BUCKET" \
+            --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
+            --key "$PLAN_KEY" \
+            "$RUNNER_TEMP/tfplan" \
+            > /dev/null; then
+
+            echo "::error::Failed to download Terraform plan."
             exit 1
           fi
 

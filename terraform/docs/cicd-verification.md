@@ -732,6 +732,92 @@ GitHub ActionsとTerraformを組み合わせたCI/CDの実装により、コー�
 
 これらの検証を通じて、IaCによる環境構築だけでなく、認証・権限管理、変更管理、セキュリティ、自動化、運用時の安全性を考慮したインフラ管理について理解を深めました。
 
+## 17. レビュー指摘への対応・追加検証
+
+### 17.1 対応目的
+
+レビュー指摘を受け、Planファイル取得処理の明確化と
+エラー発生時の切り分けを目的として、
+terraform-cd.yamlを修正しました。
+
+### 17.2 修正内容
+
+- head-objectによる暗号化方式の事前確認
+- get-objectによるPlanファイル取得処理の分離
+- 各AWS CLIコマンドの失敗時のエラー出力
+- AWS CLI標準リトライ設定の明示
+- SHA-256による既存の整合性検証の維持
+
+terraform-apply.yamlは同一Job内でPlanを生成・適用する構成であり、
+S3からのPlan取得処理を使用していないため変更していません。
+
+### 17.3 検証環境
+
+| 項目 | 内容 |
+|---|---|
+| 検証日 | 2026年11月30日 |
+| 実行環境 | macOS・AWS CLI |
+| 検証対象 | 既存のPlan保存用S3バケット |
+| 検証ファイル | ダミーファイル（37バイト） |
+| 暗号化方式 | SSE-S3（AES256） |
+| リトライモード | standard |
+| 最大試行回数 | 3 |
+
+### 17.4 検証結果
+
+| 検証項目 | 結果 |
+|---|---|
+| actionlint | PASS |
+| git diff --check | PASS |
+| S3へのダミーファイル保存 | PASS |
+| head-objectによる暗号化情報取得 | PASS |
+| 暗号化方式がAES256であることの確認 | PASS |
+| get-objectによるファイル取得 | PASS |
+| SHA-256の一致確認 | PASS |
+| S3上の検証ファイル削除 | PASS |
+| S3オブジェクト残存数 | 0件 |
+| ローカル検証ファイルの削除 | PASS |
+
+### 17.5 検証エビデンス
+
+Expected SHA-256:
+
+    3794f04bb2706d23d1eacd529b1a433599de767f1941028e045f3ae0f0047e02
+
+Actual SHA-256:
+
+    3794f04bb2706d23d1eacd529b1a433599de767f1941028e045f3ae0f0047e02
+
+実行結果:
+
+    Encryption: AES256
+    PASS: Terraform plan encryption verified.
+    PASS: Terraform plan downloaded successfully.
+    PASS: Terraform plan checksum verified.
+
+検証終了後のS3オブジェクト残存数:
+
+    0
+
+### 17.6 検証範囲・制約
+
+今回の追加検証では、ローカルのAWS CLIを使用して、
+変更したS3取得処理の正常系を確認しました。
+
+以下については今回の追加検証の対象外としています。
+
+- GitHub ActionsのOIDC認証による修正後の処理実行
+- Apply Roleによる修正後の一貫した動作検証
+- 実際のTerraform PlanファイルによるApply
+- head-objectおよびget-objectの異常系テスト
+- 通信障害を意図的に発生させたリトライ動作の検証
+
+既存の自動CDによるApplyの成功実績と、
+今回の修正箇所に対する追加検証結果は区別して管理します。
+
+今回は変更箇所の限定的な検証を目的としているため、
+AWSインフラの再構築は実施していません。
+
 ## 関連資料
 
 - [Terraform README](../README.md)
