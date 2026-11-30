@@ -114,6 +114,10 @@ PushおよびPull Requestでは、以下のパスに変更がある場合にCI�
 - `.github/workflows/terraform-check.yaml`
 - `.github/workflows/terraform-cd.yaml`
 
+現在のパスフィルターには`terraform/**`が含まれるため、Terraformコードだけでなく、Terraform配下のREADMEや設計資料のみを変更した場合もCI/CDが起動します。
+
+AWS環境への変更が不要な場合は、Applyを承認せず、承認拒否またはWorkflowのキャンセルを行います。
+
 手動Plan・Apply・Destroyは、mainブランチを対象とした `workflow_dispatch` により実行します。
 
 ## 4. CIの設計

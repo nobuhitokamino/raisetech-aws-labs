@@ -196,8 +196,7 @@ AWS Providerのバージョンとチェックサムは`.terraform.lock.hcl`で�
 
 macOS ARM64とLinux AMD64に対応するProviderのチェックサムを登録し、ローカル環境とGitHub Actionsでの実行環境の違いに対応しています。
 
-CDおよび手動Terraform操作では、`terraform init -lockfile=readonly`を使用し、意図しないProviderバージョンの変更を防止しています。
-
+自動CDおよびGitHub Actionsの手動Plan・Apply・Destroyでは、`terraform init -lockfile=readonly`を使用し、意図しないProviderバージョンの変更を防止しています。
 ### S3 Backend
 
 Terraform Stateはローカルではなく、既存のS3 Backend用バケットに保存する構成です。

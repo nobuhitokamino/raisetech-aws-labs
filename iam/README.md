@@ -494,7 +494,7 @@ Apply RoleのIAM管理権限では、以下の制御を行っています。
 - アタッチ可能なAWS管理ポリシーを限定する
 - インラインポリシーの設定対象を限定する
 - Instance Profile名を限定する
-- Permissions Boundaryが設定されたIAM Roleを操作対象とする
+- IAM Roleの作成・権限ポリシー設定・Role削除など、特定のIAM操作にPermissions Boundaryの条件を設定する
 
 これらの制御によってIAM Roleの作成に伴う権限昇格リスクを軽減しています。
 
