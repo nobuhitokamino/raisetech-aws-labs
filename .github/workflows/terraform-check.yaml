@@ -6,7 +6,6 @@ on:
   push:
     branches:
       - main
-      - feature/terraform-cicd
     paths:
       - 'terraform/**'
       - '.github/workflows/terraform-check.yaml'
@@ -104,11 +103,8 @@ jobs:
 
     needs: validate
 
-    # 一時的なCD検証条件
-    if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/feature/terraform-cicd' &&
-      contains(github.event.head_commit.message, '[verify-cd]')
+    # mainブランチへのPush時のみCDを実行
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     # Terraform操作の同時実行制御
     concurrency:

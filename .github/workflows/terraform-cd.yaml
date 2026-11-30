@@ -20,13 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
-    # 一時的な検証条件
-    if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/feature/terraform-cicd' &&
-      contains(github.event.head_commit.message, '[verify-cd]')
-
-    environment: terraform-plan-verify
+    # mainブランチへのPush時のみPlanを実行
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     defaults:
       run:
@@ -352,11 +347,10 @@ jobs:
 
     needs: plan
 
-    # 一時的な検証条件
+    # mainブランチへのPushかつ適用可能なPlanがある場合のみ実行
     if: >-
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/feature/terraform-cicd' &&
-      contains(github.event.head_commit.message, '[verify-cd]') &&
+      github.ref == 'refs/heads/main' &&
       needs.plan.outputs.applyable == 'true'
 
     environment: terraform-apply
