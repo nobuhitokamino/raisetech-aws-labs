@@ -1,12 +1,42 @@
 # RaiseTech AWS Labs
 
-RaiseTechのAWS課題を通じて取り組んだ、AWSインフラの構築・設定・動作検証・障害対応の学習記録です。
+RaiseTechのAWS課題を通じて取り組んだ、AWSインフラの構築・設定・動作検証・障害対応・運用自動化の学習記録です。
 
 AWS CloudFormationとTerraformを使用し、Spring Bootアプリケーションを実行するAWSインフラ環境を構築しました。
 
 CloudFormationでは個別スタックとNested Stacksの両方を実装し、Terraformでは同じ用途のインフラ環境を7つのModuleに分割して再構築しています。
 
-Infrastructure as Code（IaC）による構成管理だけでなく、AWS上での動作検証、ログ収集、監視・通知、障害調査、リソース削除までを実践しています。
+また、GitHub ActionsによるCI/CDを実装し、コード品質・セキュリティの検証、OIDC認証、IAM権限の分離、承認付きデプロイ、デプロイ後の動作確認を自動化しました。
+
+Infrastructure as Code（IaC）による構成管理だけでなく、ログ収集、監視・通知、障害調査・復旧、安全性を考慮した変更管理、リソース削除までの一連の流れを実践しています。
+
+### 使用技術
+
+| 分類 | 使用技術 |
+|---|---|
+| クラウド | AWS |
+| IaC | CloudFormation、Terraform |
+| OS | Amazon Linux 2023 |
+| アプリケーション | Java 21、Spring Boot、MySQL |
+| CI/CD | GitHub Actions |
+| 静的解析・テスト | cfn-lint、CloudFormation Guard、Checkov、Terraform Test |
+| 認証・権限管理 | IAM、OIDC、STS、Permissions Boundary |
+| 構成・状態管理 | Git、GitHub、S3 Backend、S3 Native Locking |
+| 運用・障害調査 | AWS CLI、Linuxコマンド、systemd、cloud-init、jq |
+| 監視・ログ管理 | CloudWatch、SNS、S3 |
+
+### ドキュメント一覧
+
+| ドキュメント | 内容 |
+|---|---|
+| [CloudFormation Nested Stacks](cloudformation/nested/README.md) | Nested Stacksの構成・構築手順 |
+| [CloudFormation Guard検証記録](cloudformation/docs/guard-validation.md) | セキュリティ検証・CI |
+| [Terraform README](terraform/README.md) | Terraformの構成・設計・実装結果 |
+| [Terraform動作検証記録](terraform/docs/verification.md) | AWS環境の動作確認 |
+| [Terraform障害調査・復旧記録](terraform/docs/troubleshooting.md) | 障害原因の特定・修正・復旧 |
+| [CI/CD詳細設計](terraform/docs/cicd-design.md) | CI/CDの構成・安全制御・運用手順 |
+| [IAM・OIDC設計](iam/README.md) | 認証・権限分離・最小権限設計 |
+| [CI/CD検証記録](terraform/docs/cicd-verification.md) | 正常系・異常系の検証結果 |
 
 ## 1. 実装概要
 
@@ -88,7 +118,98 @@ Root Moduleと7つのChild Moduleに分割し、Variables・Outputsによる値�
 - [Terraform動作検証記録](terraform/docs/verification.md)
 - [Terraform障害調査・復旧記録](terraform/docs/troubleshooting.md)
 
-なお、Terraform版のGitHub ActionsによるCIは、今後の実装課題です。
+### Terraform CI/CD
+
+TerraformによるAWS環境構築後、GitHub Actionsを使用したCI/CDを実装しました。
+
+CIによるコード品質・セキュリティ検証に加え、PlanとApplyのIAM権限分離、承認付きデプロイ、意図しないリソース削除の防止を考慮した構成としています。
+
+#### CI/CD構成
+
+```mermaid
+flowchart TD
+    PR["Pull Request / main向け"] --> CI["Terraform CI"]
+    PUSH["mainへのPush"] --> CI
+
+    CI --> CHECK{"CI成功"}
+    CHECK -->|No| STOP["処理停止"]
+    CHECK -->|Yes| EVENT{"mainへのPush"}
+
+    EVENT -->|No| END["CIのみで終了"]
+    EVENT -->|Yes| PLAN["Plan RoleによるPlan"]
+
+    PLAN --> VERIFY{"Plan安全性検証"}
+    VERIFY -->|Failure| STOP
+    VERIFY -->|Success| CHANGE{"Apply可能"}
+
+    CHANGE -->|No| SKIP["Apply Skip"]
+    CHANGE -->|Yes| STORAGE[("S3 Plan Storage")]
+
+    STORAGE --> APPROVAL{"Environment承認"}
+    APPROVAL -->|Reject| STOP
+    APPROVAL -->|Approve| APPLY["Apply RoleによるApply"]
+
+    APPLY --> SMOKE["Smoke Test"]
+    SMOKE --> STATE["State検証"]
+    STATE --> CLEANUP["Cleanup"]
+```
+
+Pull RequestではCIのみを実行し、mainブランチへのPush時はCI成功後にCDを実行します。
+
+Apply前にはGitHub Environmentによる承認を必要とし、Plan Jobで生成・検証した保存済みPlanを使用してデプロイします。
+
+#### 主な実装内容
+
+| 項目 | 実装内容 |
+|---|---|
+| CI | Terraform fmt、validate、Checkov、Terraform Test |
+| AWS認証 | OIDCによる一時的な認証情報の取得 |
+| IAM権限分離 | Plan RoleとApply Roleを分離 |
+| IAM権限制限 | ARN・タグ・リージョン・条件キーによる権限の制限 |
+| Permissions Boundary | EC2用IAM Roleの権限上限を設定 |
+| Plan安全性検証 | 削除・再作成などの未許可操作を拒否 |
+| Planファイル管理 | 暗号化された非公開S3・Conditional Write |
+| 整合性検証 | SHA-256・Commit SHA・Plan有効期限の確認 |
+| 承認付きApply | GitHub Environmentによる承認 |
+| 同時実行制御 | Concurrency Group・S3 Native Locking |
+| デプロイ後検証 | Target Health・HTTP 200・State確認 |
+| 環境削除 | 承認・確認入力・削除許可リストを使用した専用Workflow |
+
+AWSの長期アクセスキーをGitHub Secretsに保存せず、OIDCによる一時的な認証情報を使用しています。
+
+また、Plan RoleにはAWSインフラの変更権限を付与せず、Apply RoleとはStateおよびPlan保存用S3へのアクセス権限も分離しています。
+
+#### 主な検証結果
+
+| 検証項目 | 結果 |
+|---|---|
+| 自動CDによる新規構築 | 54リソース作成成功 |
+| Refresh・冪等性 | 追加・変更・削除すべて0件 |
+| 既存リソース更新 | CloudWatch AlarmのCPU閾値70%から75%へ変更 |
+| 設定復元 | Git revertにより75%から70%へ復元 |
+| デプロイ後のSmoke Test | Target Health正常・HTTP 200 |
+| CI失敗時のCD停止 | 成功 |
+| 削除を含むPlanの拒否 | 成功 |
+| 削除拒否後の環境維持 | 成功 |
+| Plan保存用S3の権限分離 | 許可・拒否の両方を確認 |
+| 承認付きDestroy | 54リソース削除成功 |
+| 最終State | 管理リソース0件 |
+
+通常のCDではリソースの削除・再作成を禁止し、環境削除には専用のDestroyワークフローを使用しています。
+
+正常系だけでなく、フォーマット違反によるCI失敗、削除を含むPlanの拒否、IAM権限によるアクセス拒否などの異常系テストも実施しました。
+
+主要な実動作検証は検証用ブランチで実施し、その後、mainブランチを対象とする正式運用向けの設定に変更しました。
+
+正式運用設定でのmain上の実行確認は、最終マージ後に実施予定です。
+
+**関連資料**
+
+- [CI/CD詳細設計](terraform/docs/cicd-design.md)
+- [IAM・OIDC設計](iam/README.md)
+- [CI/CD検証記録](terraform/docs/cicd-verification.md)
+- [GitHub Actionsワークフロー](.github/workflows/)
+- [GitHub Actions実行履歴](https://github.com/nobuhitokamino/raisetech-aws-labs/actions)
 
 ## 2. ディレクトリ構成
 
@@ -115,6 +236,18 @@ Root Moduleと7つのChild Moduleに分割し、Variables・Outputsによる値�
 | `terraform/docs/verification.md` | Terraform動作検証記録 |
 | `terraform/docs/troubleshooting.md` | Terraform障害調査・復旧記録 |
 | `terraform/docs/images/` | 動作検証のスクリーンショット |
+| `.github/workflows/terraform-check.yaml` | Terraform CI・CDの呼び出し |
+| `.github/workflows/terraform-cd.yaml` | 承認付き自動CD |
+| `.github/workflows/terraform-plan.yaml` | 手動Plan |
+| `.github/workflows/terraform-apply.yaml` | 承認付き手動Apply |
+| `.github/workflows/terraform-destroy.yaml` | 承認付き手動Destroy |
+| `terraform/modules/database/tests/` | RDSのセキュリティテスト |
+| `terraform/modules/security/tests/` | Security Groupのセキュリティテスト |
+| `terraform/environments/dev/destroy-allowlist.json` | Destroyの削除許可リスト |
+| `terraform/docs/cicd-design.md` | CI/CD詳細設計・運用手順 |
+| `terraform/docs/cicd-verification.md` | CI/CD正常系・異常系検証記録 |
+| `iam/README.md` | IAM・OIDC設計 |
+| `iam/policies/` | IAMポリシーテンプレート |
 
 ## 3. CloudFormationスタックの構築手順
 
@@ -449,7 +582,62 @@ CloudFormationによるインフラ構築とAWS上での動作検証を完了し
 
 これらは今回の構築で未実装の項目を整理したものであり、現在の学習環境の完成条件ではありません。
 
-## 7. 注意事項
+## 7. プロジェクト全体を通じた学習成果
+
+### 学習・実装の流れ
+
+```mermaid
+flowchart LR
+    A["CloudFormation<br/>個別スタック"] --> B["Nested Stacks"]
+    B --> C["静的解析・CI"]
+    C --> D["Terraform<br/>Module構成"]
+    D --> E["Terraform CI"]
+    E --> F["OIDC・IAM<br/>権限設計"]
+    F --> G["承認付きCD"]
+    G --> H["正常系・異常系<br/>動作検証"]
+```
+
+### 主な学習成果
+
+| 分野 | 学習・実践した内容 |
+|---|---|
+| AWSインフラ | ネットワーク、サーバー、データベース、ロードバランサーの構築 |
+| IaC | CloudFormation・Terraformによる構成管理、依存関係、Module設計 |
+| Linux | systemd、cloud-init、ログ調査、プロセス・通信状態の確認 |
+| セキュリティ | Security Group、WAF、Secrets Manager、IAM権限制御 |
+| 監視・運用 | CloudWatchによるログ収集・異常検知・SNS通知 |
+| 障害対応 | ログによる原因特定、コード修正、再構築、復旧確認 |
+| CI/CD | コード品質検証、OIDC認証、承認付きデプロイ |
+| 変更管理 | Planの安全性検証、冪等性、Git revertによる設定復元 |
+| コスト管理 | 検証後のリソース削除と残存リソースの確認 |
+
+### 設計・実装で工夫した点
+
+- CloudFormationとTerraformの両方を実装し、IaCツールによる構成管理の違いを比較した。
+- 構築時のエラーに対して、LinuxのログやAWSの監視情報を使用して原因を調査し、コード修正による復旧を実施した。
+- IAM権限をサービスや用途ごとに分割し、ARN・タグ・条件キーなどを使用して必要な操作に制限した。
+- PlanとApplyを分離し、承認前に変更計画を確認できるCI/CDを設計した。
+- 正常系だけでなく異常系の検証も実施し、意図しない変更や削除を防止する仕組みの動作を確認した。
+
+### 今後の改善課題
+
+今回の構成は個人の学習環境を対象としています。
+
+今後は実運用や複数環境への展開を想定し、以下の改善を検討します。
+
+| 分野 | 改善の方向性 |
+|---|---|
+| 可用性 | EC2 Auto Scaling、RDS Multi-AZ |
+| ネットワーク | EC2のPrivate Subnet化、管理経路の見直し |
+| セキュリティ | HTTPS対応、DB専用ユーザーによる権限分離 |
+| Terraform | Moduleの汎用性・再利用性の向上 |
+| IAM | Apply RoleとDestroy Roleの分離、IAM管理基盤のIaC化 |
+| CI/CD | 承認者の分離、セキュリティ検証・異常系テストの拡張 |
+| 運用 | 定期的なDrift検知、障害発生時の復旧手順の整備 |
+
+実装済みの機能と未実施の検証項目については、各設計書および検証記録に記載しています。
+
+## 8. 注意事項
 
 本リポジトリは学習を目的としたものです。
 
@@ -462,3 +650,19 @@ AWSリソースの作成・稼働には料金が発生する場合がありま�
 CloudFormationスタックの削除時には、`Fn::ImportValue` による依存関係に注意してください。
 
 S3バケットは `DeletionPolicy` の設定によってスタック削除後も残る場合があります。また、RDSなどのリソースは削除時の設定によってデータが失われるため、必要なデータは事前にバックアップしてください。
+
+### Terraform CI/CDに関する注意事項
+
+mainブランチへのPush時は、対象ファイルの変更に応じてTerraform CI/CDが起動します。
+
+AWS環境の構築・変更が不要な場合はApplyを承認しないでください。
+
+CI/CD用IAM Role、OIDC Provider、Permissions Boundary、State管理用S3、Plan保存用S3は事前準備が必要です。
+
+Terraform State、Planファイル、長期アクセスキー、秘密鍵、認証情報などの機密情報はGitHubへ保存しないでください。
+
+TerraformによるDestroyでは、RDSのデータやALBアクセスログも削除されるため、必要なデータは事前にバックアップしてください。
+
+2026年11月30日の最終Destroy後は、dev環境のTerraform管理リソースが0件であることを確認しています。
+
+CI/CDおよびState管理に必要な管理基盤は維持しています。
