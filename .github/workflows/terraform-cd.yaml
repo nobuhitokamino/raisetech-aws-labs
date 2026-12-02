@@ -1,0 +1,763 @@
+name: Terraform CD
+
+# 再利用可能なワークフロー
+on:
+  workflow_call:
+    secrets:
+      MY_IP_CIDR:
+        required: true
+      NOTIFICATION_EMAIL:
+        required: true
+
+# GitHub・OIDCの権限
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    name: Generate Terraform Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    # mainブランチへのPush時のみPlanを実行
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform/environments/dev
+
+    env:
+      EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      PLAN_BUCKET: raisetech-tf-cd-plans-${{ vars.AWS_ACCOUNT_ID }}-apne1
+      AWS_PAGER: ""
+      TF_IN_AUTOMATION: "true"
+
+    outputs:
+      applyable: ${{ steps.verify_plan.outputs.applyable }}
+      plan_key: ${{ steps.upload_plan.outputs.plan_key }}
+      plan_sha256: ${{ steps.upload_plan.outputs.plan_sha256 }}
+      commit_sha: ${{ steps.upload_plan.outputs.commit_sha }}
+      created_at: ${{ steps.upload_plan.outputs.created_at }}
+      working_dir: ${{ steps.upload_plan.outputs.working_dir }}
+      runner_arch: ${{ steps.upload_plan.outputs.runner_arch }}
+
+    steps:
+      # 1. 対象コミットの取得
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # 2. Terraform CLIの準備
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+
+      # 3. Plan RoleによるOIDC認証
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          role-session-name: RaiseTechTerraformCDPlan
+
+      # 4. AWSアカウント・Roleの確認
+      - name: Verify AWS Identity
+        run: |
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account \
+            --output text)
+
+          ACTUAL_ARN=$(aws sts get-caller-identity \
+            --query Arn \
+            --output text)
+
+          EXPECTED_ARN="arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/RaiseTechTerraformCDRole/RaiseTechTerraformCDPlan"
+
+          [[ "$ACTUAL_ACCOUNT_ID" == "$EXPECTED_ACCOUNT_ID" ]]
+          [[ "$ACTUAL_ARN" == "$EXPECTED_ARN" ]]
+
+          echo "AWS account and Plan Role verified."
+
+      # 5. Terraform Backendの初期化
+      - name: Terraform Init
+        run: terraform init -input=false -no-color -lockfile=readonly
+
+      # 6. Backend・Workspace・Commitの確認
+      - name: Verify Terraform Environment
+        run: |
+          EXPECTED_BUCKET="aws-multi-az-portfolio-state-${EXPECTED_ACCOUNT_ID}-apne1"
+
+          jq -e \
+            --arg bucket "$EXPECTED_BUCKET" '
+              .backend.type == "s3"
+              and .backend.config.bucket == $bucket
+              and .backend.config.key == "raisetech-aws-labs/dev/terraform.tfstate"
+              and .backend.config.region == "ap-northeast-1"
+              and .backend.config.encrypt == true
+              and .backend.config.use_lockfile == true
+            ' .terraform/terraform.tfstate > /dev/null
+
+          [[ "$(terraform workspace show)" == "default" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+
+          echo "Backend, workspace and commit verified."
+
+      # 7. Terraform構成の検証
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      # 8. Terraform Planの生成
+      - name: Terraform Plan
+        env:
+          TF_VAR_my_ip: ${{ secrets.MY_IP_CIDR }}
+          TF_VAR_ec2_key_name: ${{ vars.EC2_KEY_NAME }}
+          TF_VAR_notification_email: ${{ secrets.NOTIFICATION_EMAIL }}
+        run: |
+          umask 077
+
+          terraform plan \
+            -input=false \
+            -no-color \
+            -lock-timeout=3m \
+            -out="$RUNNER_TEMP/tfplan" \
+            > "$RUNNER_TEMP/terraform-plan.log" 2>&1
+
+          echo "Terraform plan created successfully."
+
+      # 9. Planの安全性検証
+      - name: Verify Terraform Plan
+        id: verify_plan
+        run: |
+          umask 077
+
+          SUMMARY=$(terraform show -json "$RUNNER_TEMP/tfplan" \
+            2> "$RUNNER_TEMP/terraform-show.log" | jq -e '
+              (.resource_changes // []) as $changes |
+              {
+                add: ([$changes[] |
+                  select(.change.actions == ["create"])] | length),
+                change: ([$changes[] |
+                  select(.change.actions == ["update"])] | length),
+                destroy: ([$changes[] |
+                  select(.change.actions | index("delete"))] | length),
+                blocked: ([$changes[] |
+                  select(
+                    .previous_address != null
+                    or .deposed != null
+                    or .change.importing != null
+                    or (
+                      .mode == "managed"
+                      and (
+                        .change.actions != ["create"]
+                        and .change.actions != ["update"]
+                        and .change.actions != ["no-op"]
+                      )
+                    )
+                    or (
+                      .mode == "data"
+                      and (
+                        .change.actions != ["read"]
+                        and .change.actions != ["no-op"]
+                      )
+                    )
+                    or (
+                      .mode != "managed"
+                      and .mode != "data"
+                    )
+                  )] | length),
+                applyable: .applyable,
+                complete: .complete,
+                errored: .errored
+              }
+            ')
+
+          echo "$SUMMARY" | jq .
+
+          if ! echo "$SUMMARY" | jq -e '
+            .destroy == 0
+            and .blocked == 0
+            and .complete == true
+            and .errored == false
+            and (.applyable | type == "boolean")
+            and (
+              (.add + .change == 0)
+              or .applyable == true
+            )
+          ' > /dev/null; then
+            echo "::error::Terraform plan verification failed."
+            exit 1
+          fi
+
+          APPLYABLE=$(echo "$SUMMARY" | jq -r '.applyable')
+
+          echo "applyable=$APPLYABLE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Terraform CD Plan"
+            echo ""
+            echo "Commit: $GITHUB_SHA"
+            echo ""
+            echo '```json'
+            echo "$SUMMARY" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Terraform plan verification passed."
+
+      # 承認用の変更対象一覧
+      - name: Summarize Terraform Changes
+        run: |
+          umask 077
+
+          {
+            echo "## Planned Resource Changes"
+            echo ""
+            echo '```text'
+
+            terraform show -json "$RUNNER_TEMP/tfplan" \
+              2>> "$RUNNER_TEMP/terraform-show.log" | jq -r '
+                (.resource_changes // [])
+                | .[]
+                | select(
+                    .mode == "managed"
+                    and .change.actions != ["no-op"]
+                  )
+                | [
+                    (.change.actions | join(",")),
+                    .address
+                  ]
+                | @tsv
+              '
+
+            echo '```'
+            echo ""
+            echo "## Planned Output Changes"
+            echo ""
+            echo '```text'
+
+            terraform show -json "$RUNNER_TEMP/tfplan" \
+              2>> "$RUNNER_TEMP/terraform-show.log" | jq -r '
+                (.output_changes // {})
+                | to_entries[]
+                | select(.value.actions != ["no-op"])
+                | [
+                    (.value.actions | join(",")),
+                    .key
+                  ]
+                | @tsv
+              '
+
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 10. 保存済みPlanのアップロード
+      - name: Upload Terraform Plan
+        id: upload_plan
+        if: steps.verify_plan.outputs.applyable == 'true'
+        run: |
+          umask 077
+
+          PLAN_FILE="$RUNNER_TEMP/tfplan"
+
+          PLAN_KEY="dev/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/tfplan"
+
+          PLAN_SHA256=$(sha256sum "$PLAN_FILE" | awk '{print $1}')
+
+          CREATED_AT=$(date +%s)
+
+          aws s3api put-object \
+            --bucket "$PLAN_BUCKET" \
+            --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
+            --key "$PLAN_KEY" \
+            --body "$PLAN_FILE" \
+            --if-none-match "*" \
+            --server-side-encryption AES256 \
+            > /dev/null
+
+          {
+            echo "plan_key=$PLAN_KEY"
+            echo "plan_sha256=$PLAN_SHA256"
+            echo "commit_sha=$GITHUB_SHA"
+            echo "created_at=$CREATED_AT"
+            echo "working_dir=$(pwd -P)"
+            echo "runner_arch=$RUNNER_ARCH"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Terraform plan uploaded successfully."
+
+      # Terraform Planエラーの分類
+      - name: Diagnose Terraform Plan Failure
+        if: failure()
+        working-directory: ${{ runner.temp }}
+        run: |
+          for LOG_FILE in \
+            "$RUNNER_TEMP/terraform-plan.log" \
+            "$RUNNER_TEMP/terraform-show.log"
+          do
+            if [[ ! -s "$LOG_FILE" ]]; then
+              continue
+            fi
+
+            echo "Checking $(basename "$LOG_FILE")"
+
+            if grep -Eiq 'AccessDenied|UnauthorizedOperation|not authorized' "$LOG_FILE"; then
+              echo "::warning::Possible IAM permission error."
+
+            elif grep -Eiq 'ExpiredToken|InvalidClientTokenId|InvalidIdentityToken' "$LOG_FILE"; then
+              echo "::warning::Possible AWS authentication error."
+
+            elif grep -Eiq 'Error acquiring the state lock' "$LOG_FILE"; then
+              echo "::warning::Possible Terraform state lock error."
+
+            elif grep -Eiq 'Throttling|RequestLimitExceeded|TooManyRequests' "$LOG_FILE"; then
+              echo "::warning::Possible AWS API throttling."
+
+            elif grep -Eiq 'timed out|deadline exceeded|context deadline' "$LOG_FILE"; then
+              echo "::warning::Possible timeout error."
+
+            else
+              echo "No known error pattern detected."
+            fi
+          done
+
+          echo "Check the failed step and AWS CloudTrail for further investigation."
+
+      # 11. 一時ファイルの削除
+      - name: Cleanup Terraform Temporary Files
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          rm -f -- \
+            "$RUNNER_TEMP/tfplan" \
+            "$RUNNER_TEMP/terraform-plan.log" \
+            "$RUNNER_TEMP/terraform-show.log"
+
+          echo "Terraform temporary files removed."
+
+  apply:
+    name: Apply Terraform Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+
+    needs: plan
+
+    # mainブランチへのPushかつ適用可能なPlanがある場合のみ実行
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.applyable == 'true'
+
+    environment: terraform-apply
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform/environments/dev
+
+    env:
+      EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      PLAN_BUCKET: raisetech-tf-cd-plans-${{ vars.AWS_ACCOUNT_ID }}-apne1
+      PLAN_KEY: ${{ needs.plan.outputs.plan_key }}
+      EXPECTED_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+      EXPECTED_COMMIT_SHA: ${{ needs.plan.outputs.commit_sha }}
+      PLAN_CREATED_AT: ${{ needs.plan.outputs.created_at }}
+      EXPECTED_WORKING_DIR: ${{ needs.plan.outputs.working_dir }}
+      EXPECTED_RUNNER_ARCH: ${{ needs.plan.outputs.runner_arch }}
+      PLAN_MAX_AGE_SECONDS: "3600"
+      AWS_PAGER: ""
+      TF_IN_AUTOMATION: "true"
+
+    steps:
+      # 1. Planのメタデータ検証
+      - name: Verify Plan Metadata
+        id: verify_metadata
+        working-directory: ${{ runner.temp }}
+        run: |
+          EXPECTED_KEY="dev/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/tfplan"
+
+          if [[ "$PLAN_KEY" != "$EXPECTED_KEY" ]]; then
+            echo "::error::Plan object key mismatch."
+            exit 1
+          fi
+
+          if [[ "$EXPECTED_COMMIT_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Commit SHA mismatch."
+            exit 1
+          fi
+
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid SHA-256 format."
+            exit 1
+          fi
+
+          if [[ ! "$PLAN_CREATED_AT" =~ ^[1-9][0-9]{9}$ ]]; then
+            echo "::error::Invalid plan timestamp."
+            exit 1
+          fi
+
+          CURRENT_TIME=$(date +%s)
+          PLAN_AGE=$((CURRENT_TIME - PLAN_CREATED_AT))
+
+          if (( PLAN_AGE < 0 || PLAN_AGE >= PLAN_MAX_AGE_SECONDS )); then
+            echo "::error::Terraform plan has expired or has an invalid timestamp."
+            exit 1
+          fi
+
+          if [[ "$RUNNER_ARCH" != "$EXPECTED_RUNNER_ARCH" ]]; then
+            echo "::error::Runner architecture mismatch."
+            exit 1
+          fi
+
+          echo "Plan metadata verified."
+          echo "Plan age: ${PLAN_AGE} seconds."
+
+      # 2. Plan生成時と同じコミットの取得
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # 3. Terraform CLIの準備
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+
+      # 4. Apply RoleによるOIDC認証
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          role-session-name: RaiseTechTerraformCDApply
+          role-duration-seconds: 3600
+
+      # 5. AWSアカウント・Roleの確認
+      - name: Verify AWS Identity
+        id: verify_identity
+        run: |
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account \
+            --output text)
+
+          ACTUAL_ARN=$(aws sts get-caller-identity \
+            --query Arn \
+            --output text)
+
+          EXPECTED_ARN="arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/RaiseTechTerraformApplyRole/RaiseTechTerraformCDApply"
+
+          [[ "$ACTUAL_ACCOUNT_ID" == "$EXPECTED_ACCOUNT_ID" ]]
+          [[ "$ACTUAL_ARN" == "$EXPECTED_ARN" ]]
+
+          echo "AWS account and Apply Role verified."
+
+      # 6. Terraform Backendの初期化
+      - name: Terraform Init
+        run: terraform init -input=false -no-color -lockfile=readonly
+
+      # 7. Backend・Workspace・実行環境の確認
+      - name: Verify Terraform Environment
+        run: |
+          EXPECTED_BUCKET="aws-multi-az-portfolio-state-${EXPECTED_ACCOUNT_ID}-apne1"
+
+          jq -e \
+            --arg bucket "$EXPECTED_BUCKET" '
+              .backend.type == "s3"
+              and .backend.config.bucket == $bucket
+              and .backend.config.key == "raisetech-aws-labs/dev/terraform.tfstate"
+              and .backend.config.region == "ap-northeast-1"
+              and .backend.config.encrypt == true
+              and .backend.config.use_lockfile == true
+            ' .terraform/terraform.tfstate > /dev/null
+
+          [[ "$(terraform workspace show)" == "default" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(pwd -P)" == "$EXPECTED_WORKING_DIR" ]]
+
+          echo "Backend, workspace and execution environment verified."
+
+      # 8. Terraform構成の検証
+      - name: Terraform Validate
+        run: terraform validate -no-color
+
+      # 9. 保存済みPlanの暗号化確認・取得
+      - name: Download Terraform Plan
+        env:
+          AWS_RETRY_MODE: standard
+          AWS_MAX_ATTEMPTS: "3"
+
+        run: |
+          umask 077
+
+          # 暗号化方式の確認
+          if ! ENCRYPTION=$(aws s3api head-object \
+            --bucket "$PLAN_BUCKET" \
+            --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
+            --key "$PLAN_KEY" \
+            --query ServerSideEncryption \
+            --output text); then
+
+            echo "::error::Failed to retrieve Terraform plan metadata."
+            exit 1
+          fi
+
+          if [[ "$ENCRYPTION" != "AES256" ]]; then
+            echo "::error::Unexpected plan encryption configuration."
+            exit 1
+          fi
+
+          echo "Terraform plan encryption verified."
+
+          # Planファイルの取得
+          if ! aws s3api get-object \
+            --bucket "$PLAN_BUCKET" \
+            --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
+            --key "$PLAN_KEY" \
+            "$RUNNER_TEMP/tfplan" \
+            > /dev/null; then
+
+            echo "::error::Failed to download Terraform plan."
+            exit 1
+          fi
+
+          echo "Terraform plan downloaded successfully."
+
+      # 10. Planファイルの整合性確認
+      - name: Verify Plan Integrity
+        run: |
+          ACTUAL_SHA256=$(sha256sum \
+            "$RUNNER_TEMP/tfplan" | awk '{print $1}')
+
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::Terraform plan checksum mismatch."
+            exit 1
+          fi
+
+          echo "Terraform plan checksum verified."
+
+      # 11. 古いPlanの適用防止
+      - name: Verify Plan Freshness
+        run: |
+          CURRENT_TIME=$(date +%s)
+          PLAN_AGE=$((CURRENT_TIME - PLAN_CREATED_AT))
+
+          if (( PLAN_AGE < 0 || PLAN_AGE >= PLAN_MAX_AGE_SECONDS )); then
+            echo "::error::Terraform plan has expired."
+            exit 1
+          fi
+
+          LATEST_COMMIT=$(git ls-remote \
+            --exit-code \
+            origin \
+            "refs/heads/${GITHUB_REF_NAME}" \
+            | awk '{print $1}')
+
+          if [[ "$LATEST_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error::A newer commit exists. Generate a new plan."
+            exit 1
+          fi
+
+          echo "Plan freshness and latest commit verified."
+
+      # 12. 承認済みPlanの適用
+      - name: Terraform Apply
+        id: terraform_apply
+        run: |
+          umask 077
+
+          if terraform apply \
+            -input=false \
+            -no-color \
+            -lock-timeout=3m \
+            "$RUNNER_TEMP/tfplan" \
+            > "$RUNNER_TEMP/terraform-apply.log" 2>&1; then
+
+            echo "Terraform apply completed successfully."
+
+          else
+
+            echo "::error::Terraform apply failed."
+            exit 1
+
+          fi
+
+      # デプロイ後のアプリケーション動作確認
+      - name: Smoke Test
+        timeout-minutes: 10
+        run: |
+          ALB_DNS_NAME=$(terraform output -raw alb_dns_name)
+
+          TARGET_GROUP_FULL_NAME=$(terraform output -raw target_group_full_name)
+
+          INSTANCE_ID=$(terraform output -raw ec2_instance_id)
+
+          TARGET_GROUP_ARN="arn:aws:elasticloadbalancing:ap-northeast-1:${EXPECTED_ACCOUNT_ID}:${TARGET_GROUP_FULL_NAME}"
+
+          [[ "$TARGET_GROUP_FULL_NAME" == targetgroup/raisetech-tf-alb-tg/* ]]
+          [[ "$INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]]
+          [[ "$ALB_DNS_NAME" =~ ^[a-zA-Z0-9.-]+\.elb\.amazonaws\.com$ ]]
+
+          for ATTEMPT in {1..30}
+          do
+            TARGET_STATE=$(aws elbv2 describe-target-health \
+              --region ap-northeast-1 \
+              --target-group-arn "$TARGET_GROUP_ARN" \
+              --targets "Id=$INSTANCE_ID,Port=8080" \
+              --query 'TargetHealthDescriptions[0].TargetHealth.State' \
+              --output text)
+
+            echo "Attempt ${ATTEMPT}/30: Target state = $TARGET_STATE"
+
+            if [[ "$TARGET_STATE" == "healthy" ]]; then
+
+              if HTTP_STATUS=$(curl -sS \
+                --connect-timeout 5 \
+                --max-time 10 \
+                -o /dev/null \
+                -w '%{http_code}' \
+                "http://${ALB_DNS_NAME}/"); then
+
+                echo "HTTP status: $HTTP_STATUS"
+
+                if [[ "$HTTP_STATUS" == "200" ]]; then
+                  echo "Smoke test passed."
+                  exit 0
+                fi
+
+              else
+                echo "HTTP connection failed. Retrying."
+              fi
+
+            fi
+
+            if (( ATTEMPT < 30 )); then
+              sleep 10
+            fi
+          done
+
+          echo "::error::Application smoke test failed."
+          exit 1
+
+      # Apply後のTerraform State確認
+      - name: Verify Terraform State
+        run: |
+          umask 077
+
+          SUMMARY=$(terraform state pull | jq -e '
+            {
+              serial,
+              managed_count: (
+                [
+                  .resources[]
+                  | select(.mode == "managed")
+                  | .instances[]
+                ] | length
+              ),
+              data_count: (
+                [
+                  .resources[]
+                  | select(.mode == "data")
+                  | .instances[]
+                ] | length
+              ),
+              tainted_count: (
+                [
+                  .resources[]
+                  | select(.mode == "managed")
+                  | .instances[]
+                  | select(.status == "tainted")
+                ] | length
+              )
+            }
+          ')
+
+          echo "$SUMMARY" | jq .
+
+          if ! echo "$SUMMARY" | jq -e '
+            .managed_count > 0
+            and .tainted_count == 0
+          ' > /dev/null; then
+            echo "::error::Terraform state verification failed."
+            exit 1
+          fi
+
+          {
+            echo "## Terraform CD Result"
+            echo ""
+            echo "- Terraform Apply: Success"
+            echo "- Target Health: healthy"
+            echo "- HTTP Status: 200"
+            echo ""
+            echo '```json'
+            echo "$SUMMARY" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Terraform state verification passed."
+
+      # 13. Terraformエラーの分類
+      - name: Diagnose Terraform Failure
+        if: failure()
+        working-directory: ${{ runner.temp }}
+        run: |
+          LOG_FILE="$RUNNER_TEMP/terraform-apply.log"
+
+          if [[ ! -s "$LOG_FILE" ]]; then
+            echo "Check the failed step for further investigation."
+            exit 0
+          fi
+
+          if grep -Eiq 'AccessDenied|UnauthorizedOperation|not authorized' "$LOG_FILE"; then
+            echo "::warning::Possible IAM permission error."
+
+          elif grep -Eiq 'ExpiredToken|InvalidClientTokenId|InvalidIdentityToken' "$LOG_FILE"; then
+            echo "::warning::Possible AWS authentication error."
+
+          elif grep -Eiq 'Error acquiring the state lock' "$LOG_FILE"; then
+            echo "::warning::Possible Terraform state lock error."
+
+          elif grep -Eiq 'Saved plan is stale|Saved plan does not match' "$LOG_FILE"; then
+            echo "::warning::Saved plan mismatch. A new plan is required."
+
+          elif grep -Eiq 'Throttling|RequestLimitExceeded|TooManyRequests' "$LOG_FILE"; then
+            echo "::warning::Possible AWS API throttling."
+
+          elif grep -Eiq 'timed out|deadline exceeded|context deadline' "$LOG_FILE"; then
+            echo "::warning::Possible timeout error."
+
+          else
+            echo "No known error pattern detected."
+          fi
+
+          echo "Check AWS CloudTrail for further investigation."
+
+      # 14. S3上の一時Planを削除
+      - name: Delete Stored Terraform Plan
+        if: always() && steps.verify_metadata.outcome == 'success' && steps.verify_identity.outcome == 'success'
+        working-directory: ${{ runner.temp }}
+        run: |
+          aws s3api delete-object \
+            --bucket "$PLAN_BUCKET" \
+            --expected-bucket-owner "$EXPECTED_ACCOUNT_ID" \
+            --key "$PLAN_KEY"
+
+          echo "Stored Terraform plan deleted."
+
+      # 15. ローカル一時ファイルの削除
+      - name: Cleanup Terraform Temporary Files
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          rm -f -- \
+            "$RUNNER_TEMP/tfplan" \
+            "$RUNNER_TEMP/terraform-apply.log"
+
+          echo "Terraform temporary files removed."

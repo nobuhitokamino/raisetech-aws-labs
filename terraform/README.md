@@ -12,6 +12,16 @@ Terraformによる環境構築後は、AWS上でアプリケーション、ネ�
 
 検証終了後には、Terraformによる全リソースの削除と残存リソースの確認まで実施しています。
 
+さらに、GitHub ActionsによるTerraform CI/CDを実装しました。
+
+CIではTerraform fmt、validate、Checkovによるセキュリティ検証、Terraform Testを実行しています。
+
+CDではOIDC認証、PlanとApplyのIAM権限分離、S3によるPlanファイルの管理、Environmentによる承認、デプロイ後のSmoke Testを実装しています。
+
+また、意図しないリソース削除・再作成を防止するためのPlan検証と、専用のDestroyワークフローを実装しました。
+
+正常系・異常系の動作検証を通じて、IaCによる環境構築だけでなく、安全性を考慮した変更管理と運用自動化についても学習しました。
+
 ## 2. システム構成
 
 ### 構成概要
@@ -73,9 +83,12 @@ EC2へのSSH接続は、指定したグローバルIPv4アドレス（/32）の�
 
 ```text
 terraform/
+├── README.md
 ├── environments/
 │   └── dev/
+│       ├── .terraform.lock.hcl
 │       ├── backend.tf
+│       ├── destroy-allowlist.json
 │       ├── main.tf
 │       ├── outputs.tf
 │       ├── providers.tf
@@ -84,8 +97,12 @@ terraform/
 ├── modules/
 │   ├── network/
 │   ├── security/
+│   │   └── tests/
+│   │       └── ssh.tftest.hcl
 │   ├── logging/
 │   ├── database/
+│   │   └── tests/
+│   │       └── rds.tftest.hcl
 │   ├── application/
 │   ├── waf/
 │   └── monitoring/
@@ -94,10 +111,18 @@ terraform/
 └── docs/
     ├── verification.md
     ├── troubleshooting.md
+    ├── cicd-design.md
+    ├── cicd-verification.md
     └── images/
 ```
 
-`docs/`以下は検証記録とスクリーンショットを整理するためのディレクトリです。
+`docs/`以下には、Terraformの動作検証記録、障害調査・復旧記録、CI/CD設計書、CI/CD検証記録を配置しています。
+
+Database ModuleとSecurity Moduleには、Terraform Testを実行するためのテストファイルを配置しています。
+
+`destroy-allowlist.json`は、Destroyワークフローで削除を許可するリソースアドレスを管理するためのファイルです。
+
+GitHub Actionsのワークフローはリポジトリ直下の`.github/workflows/`、IAMポリシーテンプレートは`iam/policies/`に配置しています。
 
 各Moduleには、基本的に以下の3ファイルを配置しています。
 
@@ -131,25 +156,47 @@ CloudFormationで使用していたParameters・Outputs・ImportValueに相当�
 
 ### 依存関係の管理
 
-Terraformではリソース間の参照による暗黙的な依存関係を利用しています。
+Terraformでは、リソース間の参照による暗黙的な依存関係を基本としています。
 
-また、RDSのエラーログ用Log GroupをRDSより先に作成するため、Database ModuleにはLogging Moduleへの明示的な依存関係を設定しています。
+以前はModule単位の`depends_on`を使用していましたが、依存関係の範囲を必要なリソースに限定するため、Logging ModuleのOutputに明示的な依存関係を設定する構成へ変更しました。
+
+例えば、RDSのエラーログ用Log GroupをRDSより先に作成するため、以下のように設定しています。
 
 ```hcl
-depends_on = [module.logging]
+output "rds_instance_identifier" {
+  description = "RDS instance identifier after the error log group is ready"
+  value       = var.rds_instance_identifier
+
+  depends_on = [
+    aws_cloudwatch_log_group.rds_error
+  ]
+}
 ```
 
-Application Moduleでも、ALBアクセスログ用S3バケットの設定が完了してからリソースを作成できるようにしています。
+Root Moduleでは、このOutputをDatabase Moduleの入力変数として参照しています。
+
+ALBアクセスログについても、S3バケットポリシー、Block Public Access、暗号化設定が完了してからALBのアクセスログ設定を行えるように、Logging ModuleのOutputに依存関係を定義しています。
+
+これにより、Module全体への依存を避け、必要な処理に限定した依存関係を管理しています。
 
 ## 5. TerraformのバージョンとState管理
 
 ### バージョン条件
 
-- Terraform：1.17.0以上、2.0.0未満
-- AWS Provider：6.x系
+| 項目 | バージョン条件 | CI/CDでの使用バージョン |
+|---|---|---|
+| Terraform | 1.17.0以上、2.0.0未満 | 1.17.2 |
+| AWS Provider | 6.x系 | 6.73.0 |
+| Checkov | - | 3.4.6 |
+| Python | - | 3.13 |
 
 `versions.tf`でTerraformおよびProviderのバージョン条件を定義しています。
 
+AWS Providerのバージョンとチェックサムは`.terraform.lock.hcl`で管理しています。
+
+macOS ARM64とLinux AMD64に対応するProviderのチェックサムを登録し、ローカル環境とGitHub Actionsでの実行環境の違いに対応しています。
+
+自動CDおよびGitHub Actionsの手動Plan・Apply・Destroyでは、`terraform init -lockfile=readonly`を使用し、意図しないProviderバージョンの変更を防止しています。
 ### S3 Backend
 
 Terraform Stateはローカルではなく、既存のS3 Backend用バケットに保存する構成です。
@@ -166,7 +213,17 @@ Backend用S3バケットはTerraformの管理対象54リソースには含めて
 
 **注意：** `backend.tf`のS3バケット名は使用環境に依存するため、再利用する場合は自身が利用できるBackend用バケットを事前に準備し、設定を変更する必要があります。
 
-## 6. 構築手順
+### Planファイルの管理
+
+自動CDでは、State管理用S3とは別にPlan保存用S3バケットを使用しています。
+
+Planファイルは暗号化された非公開S3バケットに保存し、Apply時にSHA-256による整合性検証を行います。
+
+State管理用S3、Plan保存用S3、CI/CD用IAM Roleなどの管理基盤は、dev環境のTerraform管理対象には含めていません。
+
+詳細は[CI/CD詳細設計](docs/cicd-design.md)を参照してください。
+
+## 6. ローカル環境からの構築手順
 
 ### 前提条件
 
@@ -175,6 +232,13 @@ Backend用S3バケットはTerraformの管理対象54リソースには含めて
 - 東京リージョンにEC2用キーペアを準備していること
 - Terraform Backend用S3バケットを準備していること
 - AWSリソースを作成するためのIAM権限があること
+- EC2用IAM Roleに設定する`RaiseTechEC2PermissionsBoundary`を事前に作成していること
+
+IAMの事前準備については、[IAM・OIDC設計](../iam/README.md)を参照してください。
+
+GitHub Actionsを利用した構築・更新・削除については、[CI/CD詳細設計](docs/cicd-design.md)に記載しています。
+
+ローカル環境とGitHub Actionsから同時にTerraform操作を行わないように注意してください。
 
 ### 変数ファイルの準備
 
@@ -252,6 +316,12 @@ EC2にはIAM RoleとInstance Profileを設定し、必要なSecretを取得す�
 
 Spring Bootの起動時にはSecrets Managerからデータベースの認証情報を取得する構成です。
 
+EC2用IAM RoleにはPermissions Boundaryを設定し、対象RDSのSecret取得とアプリケーションログの送信に必要な権限を中心として、取得可能な権限の上限を制限しています。
+
+CI/CD用IAM RoleについてもPlan用とApply用に分離し、ARN、タグ、リージョン、条件キーなどを使用して権限を制限しています。
+
+詳細は[IAM・OIDC設計](../iam/README.md)を参照してください。
+
 ### AWS WAF
 
 以下の2種類のルールを設定しています。
@@ -326,7 +396,7 @@ Spring BootのログはCloudWatch Agentを使用してjournaldから収集して
 
 CloudWatch Alarmは5種類すべての状態と設定を確認しましたが、閾値超過による実際の異常検知・通知まで検証したのはUnHealthyHostCountです。
 
-詳細なコマンドと実行結果は、`docs/verification.md`にまとめます。
+詳細なコマンドと実行結果は、[Terraform動作検証記録](docs/verification.md)にまとめています。
 
 ## 9. 障害調査・復旧
 
@@ -356,7 +426,7 @@ Plan: 2 to add, 2 to change, 2 to destroy.
 | 15:19 | OK → ALARM |
 | 15:55 | ALARM → OK |
 
-詳細な原因調査、修正内容、復旧手順は`docs/troubleshooting.md`にまとめます。
+詳細な原因調査、修正内容、復旧手順は、[Terraform障害調査・復旧記録](docs/troubleshooting.md)にまとめています。
 
 ## 10. Terraformの差分・削除検証
 
@@ -396,7 +466,19 @@ Apply complete! Resources: 0 added, 0 changed, 54 destroyed.
 
 Terraform State保存用のS3 Backendバケットは削除していません。
 
-**注意：** ALBアクセスログ用S3バケットは空でなければ削除できません。また、本構成ではRDSの最終スナップショットを作成しないため、Destroyするとデータは失われます。
+### CI/CD導入後のDestroy
+
+CI/CDの導入に伴い、ALBアクセスログ用S3バケットに`force_destroy = true`を設定しました。
+
+これにより、対象バケットにログオブジェクトが残っている場合でも、Terraformによる削除が可能になりました。
+
+専用のDestroyワークフローでは、削除許可リストとS3バケットの削除対象を検証し、意図しない管理用S3バケットの削除を防止する仕組みを実装しています。
+
+2026年11月30日の最終Destroyでは、54リソースの削除に成功し、Stateの管理リソース数が0件であることを確認しました。
+
+詳細は[CI/CD検証記録](docs/cicd-verification.md)を参照してください。
+
+**注意：** `force_destroy = true`によりALBアクセスログも削除されます。また、本構成ではRDSの最終スナップショットを作成しないため、Destroyするとデータは失われます。
 
 ## 11. CloudFormation版との比較
 
@@ -414,9 +496,116 @@ Terraform State保存用のS3 Backendバケットは削除していません。
 
 CloudFormationとTerraformの両方で同じAWS環境を構築したことで、それぞれの構成管理、依存関係、変更内容の確認方法の違いを学習しました。
 
-## 12. 改善案・今後の課題
+## 12. GitHub ActionsによるCI/CD
 
-今回の学習環境では、CloudFormationからの再構築と基本的な動作検証を優先しました。
+TerraformによるAWS環境構築後、GitHub Actionsを使用したCI/CDを実装しました。
+
+コード品質の検証、AWS認証、変更計画の作成、承認付きデプロイ、動作確認、環境削除までの一連の操作を自動化しています。
+
+### 12.1 CI/CD構成
+
+```mermaid
+flowchart TD
+    PR["Pull Request"] --> CI["Terraform CI"]
+    PUSH["mainへのPush"] --> CI
+
+    CI --> CHECK{"CI成功"}
+    CHECK -->|No| STOP["CD停止"]
+    CHECK -->|Yes| EVENT{"mainへのPush"}
+
+    EVENT -->|No| END["CIのみで終了"]
+    EVENT -->|Yes| PLAN["Plan RoleによるPlan"]
+
+    PLAN --> VERIFY{"安全性検証"}
+    VERIFY -->|Failure| STOP
+    VERIFY -->|Success| CHANGE{"Apply可能"}
+
+    CHANGE -->|No| SKIP["Apply Skip"]
+    CHANGE -->|Yes| S3[("S3 Plan Storage")]
+
+    S3 --> APPROVAL{"Environment承認"}
+    APPROVAL -->|Reject| STOP
+    APPROVAL -->|Approve| APPLY["Apply RoleによるApply"]
+
+    APPLY --> SMOKE["Smoke Test"]
+    SMOKE --> STATE["State検証"]
+    STATE --> CLEANUP["Cleanup"]
+```
+
+### 12.2 CIの実装内容
+
+| 検証 | 内容 |
+|---|---|
+| Terraform fmt | フォーマットの検証 |
+| Terraform validate | Terraform構成の妥当性確認 |
+| Checkov | RDSの非公開設定・暗号化・SSH接続制限 |
+| Terraform Test | Database・Security Moduleのテスト |
+
+Mock Providerを使用したTerraform Testにより、AWSリソースを実際に作成せずにModuleの設定を検証しています。
+
+### 12.3 CDの実装内容
+
+| 実装 | 内容 |
+|---|---|
+| Reusable Workflow | CIとCDの処理を分離 |
+| OIDC認証 | 長期アクセスキーを使用しないAWS認証 |
+| IAM権限分離 | Plan RoleとApply Roleの分離 |
+| Plan検証 | 削除・再作成などの未許可操作を拒否 |
+| Plan保存 | 暗号化された非公開S3を使用 |
+| 整合性検証 | SHA-256によるPlanファイルの確認 |
+| 承認 | GitHub EnvironmentによるApply承認 |
+| 有効期限 | 古いPlanの適用リスクを軽減 |
+| 同時実行制御 | Concurrency GroupとStateロック |
+| Smoke Test | Target HealthとHTTP 200の確認 |
+| Cleanup | Planファイル・一時ファイルの削除 |
+
+### 12.4 ワークフロー一覧
+
+| Workflow | 用途 |
+|---|---|
+| Terraform CI | コード品質・セキュリティ検証 |
+| Terraform CD | 承認付き自動デプロイ |
+| Terraform Plan | 手動による変更計画の確認 |
+| Terraform Apply | 承認付き手動Apply |
+| Terraform Destroy | 承認付き環境削除 |
+
+通常のCDでは削除を含むPlanを拒否し、環境削除には専用のDestroyワークフローを使用しています。
+
+### 12.5 検証実績
+
+2026年11月22日〜11月30日にCI/CDの実装・動作検証・設定整理を行いました。
+
+| 検証項目 | 結果 |
+|---|---|
+| 自動CDによる新規構築 | 54リソース構築成功 |
+| Refresh・冪等性 | 追加・変更・削除なし |
+| 既存リソースの更新 | CPU閾値70%から75%へ変更 |
+| 設定復元 | Git revertにより75%から70%へ復元 |
+| Smoke Test | Healthy・HTTP 200 |
+| CI失敗時のCD停止 | 成功 |
+| 削除を含むPlanの拒否 | 成功 |
+| 削除拒否後の環境維持 | 成功 |
+| S3アクセス権限分離 | 許可・拒否を確認 |
+| 最終Destroy | 54リソース削除成功 |
+| 最終State | 管理リソース0件 |
+
+主要な実動作検証は検証用ブランチで実施しました。
+
+検証完了後はmainブランチを対象とした正式運用向けの設定に変更しています。
+
+正式運用設定でのmain上の実行確認は、最終マージ後に実施予定です。
+
+### 12.6 関連資料
+
+- [CI/CD詳細設計](docs/cicd-design.md)
+- [IAM・OIDC設計](../iam/README.md)
+- [CI/CD検証記録](docs/cicd-verification.md)
+- [GitHub Actionsワークフロー](../.github/workflows/)
+- [GitHub Actions実行履歴](https://github.com/nobuhitokamino/raisetech-aws-labs/actions)
+
+## 13. 改善案・今後の課題
+
+今回の学習環境では、CloudFormationからTerraformへの再構築、動作検証、GitHub ActionsによるCI/CDの実装を行いました。
 
 実運用や複数環境への展開を想定する場合は、以下を改善課題とします。
 
@@ -425,16 +614,23 @@ CloudFormationとTerraformの両方で同じAWS環境を構築したことで、
 | HTTPS対応 | ACM証明書、ALB HTTPS Listenerの導入 |
 | 可用性向上 | EC2 Auto Scaling、RDS Multi-AZの検討 |
 | EC2の配置 | Private Subnet化と管理経路の見直し |
-| IAMの最小権限化 | DB専用ユーザーとIAM権限の見直し |
+| IAM権限の改善 | DB専用ユーザー、Apply・Destroy Roleの分離 |
+| IAM基盤のIaC化 | CI/CD用IAM Role・S3管理基盤の構成管理 |
 | User Dataの改善 | アプリ取得バージョンの固定、初期化処理の堅牢化 |
-| Terraformの再利用性 | サブネットCIDRやリソース名の変数化 |
-| CIの導入 | GitHub Actionsでfmt・validateなどを自動検証 |
-| セキュリティチェック | Terraform向けの静的解析・ポリシー検証 |
-| テストの拡張 | アラーム閾値超過、異常系の自動テスト |
+| Terraformの再利用性 | 入力値やリソース構成の汎用性向上 |
+| セキュリティチェックの拡張 | Checkov・Terraform Testの検証対象拡張 |
+| 承認・変更管理 | 作業者と承認者の分離、ブランチ保護 |
+| Drift検知 | 定期的なPlanによる構成差分の確認 |
+| 復旧手順 | Apply失敗時の復旧方針の整備 |
+| 異常系テストの拡張 | Plan有効期限切れ・整合性不一致などの個別検証 |
 
-これらは今後の改善候補であり、今回の学習環境で実装済みの内容ではありません。
+CI/CDの基本的な機能と代表的な正常系・異常系テストは実施済みです。
 
-## 13. 注意事項
+未実施の検証項目については、[CI/CD検証記録](docs/cicd-verification.md)に記載しています。
+
+本構成は個人の学習環境を対象としており、実運用に必要なすべての要件を満たすものではありません。
+
+## 14. 注意事項
 
 本リポジトリは学習を目的としたものです。
 
@@ -444,4 +640,12 @@ AWSリソースの作成・稼働には料金が発生します。EC2やRDSを�
 
 また、TerraformのDestroyではリソースやデータが削除されるため、実行前に削除対象を必ず確認してください。
 
-この環境は2026年11月21日に構築・動作検証・削除を実施しています。
+2026年11月21日にTerraformによる環境構築・動作検証・削除を実施しました。
+
+その後、2026年11月22日〜11月30日にGitHub ActionsによるCI/CDの実装・動作検証・設定整理を実施しました。
+
+2026年11月30日の最終Destroy後は、dev環境のTerraform管理リソースが0件であることを確認しています。
+
+State管理用S3、Plan保存用S3、CI/CD用IAM Roleなどの管理基盤は維持しています。
+
+mainへのPushによって自動CDが起動するため、不要な環境構築を避ける場合はApplyを承認しないでください。
